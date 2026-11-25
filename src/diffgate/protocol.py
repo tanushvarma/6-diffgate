@@ -33,6 +33,13 @@ def get_config_path() -> Path:
     return DEFAULT_CONFIG_PATH
 
 
+def get_history_path() -> Path:
+    env = os.environ.get("DIFFGATE_HISTORY_FILE")
+    if env:
+        return Path(env)
+    return DEFAULT_STATE_DIR / "history.jsonl"
+
+
 @dataclass
 class Proposal:
     id: str

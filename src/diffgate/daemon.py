@@ -14,6 +14,7 @@ from diffgate.protocol import (
     Proposal,
     decode_msg,
     encode_msg,
+    get_history_path,
     get_pending_count_path,
     get_socket_path,
 )
@@ -24,16 +25,38 @@ class DiffgateDaemon:
         self,
         socket_path: Path | None = None,
         pending_count_path: Path | None = None,
+        history_path: Path | None = None,
         config: Config | None = None,
     ) -> None:
         self.socket_path = socket_path or get_socket_path()
         self.pending_count_path = pending_count_path or get_pending_count_path()
+        self.history_path = history_path or get_history_path()
         self.config = config or load_config()
         self.pending: dict[str, Proposal] = {}
         self.futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.history: deque[Proposal] = deque(maxlen=50)
         self.subscribers: set[asyncio.StreamWriter] = set()
         self._server: asyncio.Server | None = None
+        self._load_history()
+
+    def _load_history(self) -> None:
+        if not self.history_path.exists():
+            return
+        loaded: list[Proposal] = []
+        for line in self.history_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                loaded.append(Proposal.from_dict(decode_msg(line)))
+            except (ValueError, TypeError, KeyError):
+                continue
+        for prop in loaded[-50:]:
+            self.history.appendleft(prop)
+
+    def _persist_history(self) -> None:
+        self.history_path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [encode_msg(p.to_dict()).decode("utf-8") for p in reversed(self.history)]
+        self.history_path.write_text("".join(lines), encoding="utf-8")
 
     def _write_pending_count(self) -> None:
         count = len(self.pending)
@@ -90,6 +113,7 @@ class DiffgateDaemon:
         proposal.reason = reason
         proposal.amended_content = amended_content
         self.history.appendleft(proposal)
+        self._persist_history()
         self._write_pending_count()
         await self._broadcast({"type": "event", "event": "updated", "proposal": proposal.to_dict()})
         if fut is not None and not fut.done():

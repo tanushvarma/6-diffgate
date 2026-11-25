@@ -20,11 +20,16 @@ DEFAULT_AUTO_ALLOW: list[str] = [
 ]
 
 
+DEFAULT_WORKSPACE_ROOTS: list[str] = [str(Path.home() / "Workspace")]
+
+
 @dataclass
 class Config:
     auto_allow: list[str] = field(default_factory=lambda: list(DEFAULT_AUTO_ALLOW))
     timeout_seconds: int = 3600
     notify_tmux: bool = True
+    workspace_roots: list[str] = field(default_factory=lambda: list(DEFAULT_WORKSPACE_ROOTS))
+    git_commits_per_repo: int = 5
 
 
 def load_config(path: Path | None = None) -> Config:
@@ -32,10 +37,14 @@ def load_config(path: Path | None = None) -> Config:
     if not cfg_path.exists():
         return Config()
     data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    raw_roots = data.get("workspace_roots", DEFAULT_WORKSPACE_ROOTS)
+    roots = [str(Path(r).expanduser()) for r in raw_roots]
     return Config(
         auto_allow=list(data.get("auto_allow", DEFAULT_AUTO_ALLOW)),
         timeout_seconds=int(data.get("timeout_seconds", 3600)),
         notify_tmux=bool(data.get("notify_tmux", True)),
+        workspace_roots=roots,
+        git_commits_per_repo=int(data.get("git_commits_per_repo", 5)),
     )
 
 

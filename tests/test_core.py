@@ -9,6 +9,7 @@ from pathlib import Path
 
 from diffgate.config import Config, is_auto_allowed
 from diffgate.daemon import DiffgateDaemon
+from diffgate.gitscan import load_commit_diff, scan_workspace_repos
 from diffgate.hook import handle_pre_tool_use
 from diffgate.protocol import decode_msg, encode_msg
 
@@ -56,7 +57,12 @@ def test_daemon_approve_deny_amend_and_no_ui(tmp_path: Path) -> None:
     cfg = Config(timeout_seconds=5, notify_tmux=False)
 
     async def scenario() -> None:
-        daemon = DiffgateDaemon(socket_path=sock, pending_count_path=pending_file, config=cfg)
+        daemon = DiffgateDaemon(
+            socket_path=sock,
+            pending_count_path=pending_file,
+            history_path=tmp_path / "history.jsonl",
+            config=cfg,
+        )
         await daemon.start()
         try:
             # 1. With no TUI subscriber connected -> falls back to ask
@@ -158,3 +164,107 @@ def test_daemon_approve_deny_amend_and_no_ui(tmp_path: Path) -> None:
             shutil.rmtree(short_dir, ignore_errors=True)
 
     asyncio.run(scenario())
+
+
+def test_daemon_persists_history_across_restarts(tmp_path: Path) -> None:
+    short_dir = Path(tempfile.mkdtemp(dir="/tmp", prefix="dg-"))
+    sock = short_dir / "d.sock"
+    pending_file = tmp_path / "pending_count"
+    history_file = tmp_path / "history.jsonl"
+    target = tmp_path / "notes.txt"
+    target.write_text("v1\n")
+    cfg = Config(timeout_seconds=5, notify_tmux=False)
+
+    async def scenario() -> None:
+        d1 = DiffgateDaemon(
+            socket_path=sock,
+            pending_count_path=pending_file,
+            history_path=history_file,
+            config=cfg,
+        )
+        await d1.start()
+        try:
+            reader, writer = await asyncio.open_unix_connection(str(sock))
+            writer.write(encode_msg({"type": "subscribe"}))
+            await writer.drain()
+            await reader.readline()  # empty snapshot
+
+            payload = {
+                "cwd": str(tmp_path),
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {"Path": str(target), "Target": "v1", "Replacement": "v2"},
+                },
+            }
+            hook_task = asyncio.create_task(asyncio.to_thread(handle_pre_tool_use, payload, sock))
+            ev = decode_msg(await reader.readline())
+            pid = ev["proposal"]["id"]
+            writer.write(encode_msg({"type": "decide", "id": pid, "decision": "approved"}))
+            await writer.drain()
+            await reader.readline()
+            await hook_task
+            writer.close()
+            await writer.wait_closed()
+        finally:
+            await d1.stop()
+
+        # Start a brand new daemon instance pointing at the same history file
+        d2 = DiffgateDaemon(
+            socket_path=sock,
+            pending_count_path=pending_file,
+            history_path=history_file,
+            config=cfg,
+        )
+        await d2.start()
+        try:
+            reader, writer = await asyncio.open_unix_connection(str(sock))
+            writer.write(encode_msg({"type": "subscribe"}))
+            await writer.drain()
+            snap = decode_msg(await reader.readline())
+            assert len(snap["proposals"]) == 1
+            assert snap["proposals"][0]["status"] == "approved"
+            assert snap["proposals"][0]["after"] == "v2\n"
+            writer.close()
+            await writer.wait_closed()
+        finally:
+            await d2.stop()
+            shutil.rmtree(short_dir, ignore_errors=True)
+
+    asyncio.run(scenario())
+
+
+def test_gitscan_dirty_and_commits(tmp_path: Path) -> None:
+    import subprocess
+
+    ws = tmp_path / "ws"
+    repo = ws / "demo-repo"
+    repo.mkdir(parents=True)
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    git("init")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Tester")
+    (repo / "a.py").write_text("x = 1\n")
+    git("add", "a.py")
+    git("commit", "-m", "initial commit")
+
+    # Modify tracked file + create untracked file
+    (repo / "a.py").write_text("x = 2\n")
+    (repo / "new.py").write_text("y = 3\n")
+
+    items = scan_workspace_repos([str(ws)], commits_per_repo=5)
+    dirty = [i for i in items if i.kind == "dirty"]
+    commits = [i for i in items if i.kind == "commit"]
+
+    assert {d.rel_path for d in dirty} == {"a.py", "new.py"}
+    tracked_item = next(d for d in dirty if d.rel_path == "a.py")
+    untracked_item = next(d for d in dirty if d.rel_path == "new.py")
+    assert "+x = 2" in (tracked_item.diff_text or "")
+    assert "+y = 3" in (untracked_item.diff_text or "")
+
+    assert len(commits) == 1
+    assert "initial commit" in commits[0].title
+    commit_diff = load_commit_diff(commits[0].repo_root, commits[0].commit_sha)
+    assert "+x = 1" in commit_diff

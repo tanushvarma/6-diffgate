@@ -19,6 +19,8 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Footer, Header, Input, ListItem, ListView, Static
 
+from diffgate.config import load_config
+from diffgate.gitscan import GitItem, load_commit_diff, scan_workspace_repos
 from diffgate.hook import find_repo_root
 from diffgate.protocol import Proposal, decode_msg, encode_msg, get_socket_path
 
@@ -51,21 +53,9 @@ def ensure_daemon_running(socket_path: Path) -> None:
     )
 
 
-def render_diff_ansi(proposal: Proposal, width: int) -> Text:
-    """Render before->after unified diff via delta (or colored fallback)."""
-    before_lines = proposal.before.splitlines(keepends=True)
-    after_lines = proposal.after.splitlines(keepends=True)
-    if before_lines and not before_lines[-1].endswith("\n"):
-        before_lines[-1] += "\n"
-    if after_lines and not after_lines[-1].endswith("\n"):
-        after_lines[-1] += "\n"
-
-    from_label = "/dev/null" if proposal.is_new_file else f"a/{proposal.rel_path}"
-    to_label = f"b/{proposal.rel_path}"
-    diff_str = "".join(
-        difflib.unified_diff(before_lines, after_lines, fromfile=from_label, tofile=to_label, n=3)
-    )
-    if not diff_str:
+def render_unified_diff_ansi(diff_str: str, width: int) -> Text:
+    """Render any unified diff string via delta (or colored fallback)."""
+    if not diff_str.strip():
         return Text("(No textual diff — file contents unchanged)", style="dim italic")
 
     delta_bin = shutil.which("delta")
@@ -93,7 +83,6 @@ def render_diff_ansi(proposal: Proposal, width: int) -> Text:
         except (OSError, subprocess.SubprocessError):
             pass
 
-    # Fallback colored unified diff
     rendered = Text()
     for line in diff_str.splitlines(keepends=True):
         if line.startswith(("+++", "---")):
@@ -109,6 +98,23 @@ def render_diff_ansi(proposal: Proposal, width: int) -> Text:
     return rendered
 
 
+def render_diff_ansi(proposal: Proposal, width: int) -> Text:
+    """Render before->after unified diff via delta (or colored fallback)."""
+    before_lines = proposal.before.splitlines(keepends=True)
+    after_lines = proposal.after.splitlines(keepends=True)
+    if before_lines and not before_lines[-1].endswith("\n"):
+        before_lines[-1] += "\n"
+    if after_lines and not after_lines[-1].endswith("\n"):
+        after_lines[-1] += "\n"
+
+    from_label = "/dev/null" if proposal.is_new_file else f"a/{proposal.rel_path}"
+    to_label = f"b/{proposal.rel_path}"
+    diff_str = "".join(
+        difflib.unified_diff(before_lines, after_lines, fromfile=from_label, tofile=to_label, n=3)
+    )
+    return render_unified_diff_ansi(diff_str, width)
+
+
 STATUS_STYLE = {
     "pending": ("●", "#f7768e"),
     "approved": ("✓", "#9ece6a"),
@@ -121,7 +127,7 @@ STATUS_STYLE = {
 class ProposalListItem(ListItem):
     def __init__(self, proposal: Proposal) -> None:
         super().__init__()
-        self.proposal_id = proposal.id
+        self.item_id = proposal.id
         icon, color = STATUS_STYLE.get(proposal.status, ("?", "#c0caf5"))
         harness_tag = "agy" if proposal.harness == "antigravity" else "claude"
         label = Text()
@@ -129,6 +135,22 @@ class ProposalListItem(ListItem):
         label.append(f"[{proposal.repo}] ", style="#7aa2f7")
         label.append(f"{harness_tag} ", style="#bb9af7")
         label.append(proposal.rel_path, style="bold #c0caf5" if proposal.status == "pending" else "#565f89")
+        self._label = label
+
+    def compose(self) -> ComposeResult:
+        yield Static(self._label)
+
+
+class GitListItem(ListItem):
+    def __init__(self, item: GitItem) -> None:
+        super().__init__()
+        self.item_id = item.id
+        icon, color = ("◆", "#e0af68") if item.kind == "dirty" else ("⎇", "#7dcfff")
+        label = Text()
+        label.append(f"{icon} ", style=f"bold {color}")
+        label.append(f"[{item.repo}] ", style="#7aa2f7")
+        label.append("git ", style="#7dcfff")
+        label.append(item.title, style="#c0caf5" if item.kind == "dirty" else "#a9b1d6")
         self._label = label
 
     def compose(self) -> ComposeResult:
@@ -210,6 +232,7 @@ class DiffgateApp(App[None]):
         Binding("e", "amend", "Amend (nvim)"),
         Binding("A", "approve_all", "Approve All"),
         Binding("f", "toggle_filter", "Filter Repo"),
+        Binding("r", "refresh_git", "Refresh Git"),
         Binding("j", "cursor_down", "Down", show=False),
         Binding("k", "cursor_up", "Up", show=False),
         Binding("escape", "cancel_deny", "Cancel", show=False),
@@ -218,6 +241,7 @@ class DiffgateApp(App[None]):
 
     def __init__(self, current_repo: str | None = None, socket_path: Path | None = None) -> None:
         super().__init__()
+        self.config = load_config()
         self.socket_path = socket_path or get_socket_path()
         if current_repo:
             self.current_repo = current_repo
@@ -226,9 +250,13 @@ class DiffgateApp(App[None]):
             self.current_repo = repo_name
         self.filter_current_repo = False
         self.proposals: list[Proposal] = []
+        self.git_items: list[GitItem] = []
+        self._git_sig: list[tuple[str, float, str]] = []
+        self._commit_diff_cache: dict[str, str] = {}
         self.selected_id: str | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._sub_task: asyncio.Task[None] | None = None
+        self._git_task: asyncio.Task[None] | None = None
         self._denying_id: str | None = None
 
     def compose(self) -> ComposeResult:
@@ -250,16 +278,43 @@ class DiffgateApp(App[None]):
     async def on_mount(self) -> None:
         ensure_daemon_running(self.socket_path)
         self._sub_task = asyncio.create_task(self._subscriber_loop())
+        self._git_task = asyncio.create_task(self._git_refresh_loop())
 
     async def on_unmount(self) -> None:
         if self._sub_task:
             self._sub_task.cancel()
+        if self._git_task:
+            self._git_task.cancel()
         if self._writer:
             try:
                 self._writer.close()
                 await self._writer.wait_closed()
             except OSError:
                 pass
+
+    async def _git_refresh_loop(self) -> None:
+        while True:
+            try:
+                await self._scan_git(force=False)
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                return
+
+    async def _scan_git(self, force: bool = False) -> None:
+        items = await asyncio.to_thread(
+            scan_workspace_repos,
+            self.config.workspace_roots,
+            self.config.git_commits_per_repo,
+        )
+        sig = [(item.id, item.timestamp, item.subtitle) for item in items]
+        if force or sig != self._git_sig:
+            self._git_sig = sig
+            self.git_items = items
+            self._refresh_ui()
+
+    async def action_refresh_git(self) -> None:
+        self._commit_diff_cache.clear()
+        await self._scan_git(force=True)
 
     async def _subscriber_loop(self) -> None:
         while True:
@@ -295,7 +350,7 @@ class DiffgateApp(App[None]):
             if event == "added":
                 self.proposals.insert(0, prop)
                 # Auto-select newly arrived pending Proposal if nothing pending is selected
-                cur = self._get_selected()
+                cur = self._get_selected_proposal()
                 if cur is None or cur.status != "pending":
                     self.selected_id = prop.id
             elif event == "updated":
@@ -307,7 +362,9 @@ class DiffgateApp(App[None]):
                 )
                 self.proposals.insert(first_non_pending, prop)
                 # Advance selection to next pending Proposal if available
-                next_pending = next((p for p in self._visible_proposals() if p.status == "pending"), None)
+                next_pending = next(
+                    (p for p in self._visible_proposals() if p.status == "pending"), None
+                )
                 if next_pending is not None:
                     self.selected_id = next_pending.id
             self._refresh_ui()
@@ -317,28 +374,46 @@ class DiffgateApp(App[None]):
             return list(self.proposals)
         return [p for p in self.proposals if p.repo == self.current_repo]
 
-    def _get_selected(self) -> Proposal | None:
-        visible = self._visible_proposals()
+    def _visible_git_items(self) -> list[GitItem]:
+        if not self.filter_current_repo:
+            return list(self.git_items)
+        return [g for g in self.git_items if g.repo == self.current_repo]
+
+    def _visible_entries(self) -> list[Proposal | GitItem]:
+        return [*self._visible_proposals(), *self._visible_git_items()]
+
+    def _get_selected_entry(self) -> Proposal | GitItem | None:
+        visible = self._visible_entries()
         if not visible:
             return None
-        for p in visible:
-            if p.id == self.selected_id:
-                return p
+        for entry in visible:
+            if entry.id == self.selected_id:
+                return entry
         return visible[0]
 
+    def _get_selected_proposal(self) -> Proposal | None:
+        entry = self._get_selected_entry()
+        return entry if isinstance(entry, Proposal) else None
+
     def _refresh_ui(self) -> None:
-        visible = self._visible_proposals()
-        pending_count = sum(1 for p in visible if p.status == "pending")
+        proposals = self._visible_proposals()
+        git_items = self._visible_git_items()
+        visible: list[Proposal | GitItem] = [*proposals, *git_items]
+        pending_count = sum(1 for p in proposals if p.status == "pending")
+        dirty_count = sum(1 for g in git_items if g.kind == "dirty")
         scope = f"{self.current_repo}" if self.filter_current_repo else "all repos"
         header = self.query_one("#sidebar-header", Static)
-        header.update(f"Queue ({pending_count} pending · {scope})")
+        header.update(f"Queue ({pending_count} pending · {dirty_count} dirty · {scope})")
 
         lv = self.query_one("#queue-list", ListView)
         lv.clear()
         selected_idx = 0
-        for idx, prop in enumerate(visible):
-            lv.append(ProposalListItem(prop))
-            if prop.id == self.selected_id:
+        for idx, entry in enumerate(visible):
+            if isinstance(entry, Proposal):
+                lv.append(ProposalListItem(entry))
+            else:
+                lv.append(GitListItem(entry))
+            if entry.id == self.selected_id:
                 selected_idx = idx
         if visible:
             self.selected_id = visible[selected_idx].id
@@ -348,29 +423,50 @@ class DiffgateApp(App[None]):
     def _render_selected(self) -> None:
         meta = self.query_one("#proposal-meta", Static)
         diff_view = self.query_one("#diff-view", Static)
-        prop = self._get_selected()
-        if prop is None:
-            meta.update(Text("No Edit Proposals in queue. Waiting for claude / agy…", style="dim"))
+        entry = self._get_selected_entry()
+        if entry is None:
+            meta.update(Text("No Edit Proposals or git activity found. Waiting…", style="dim"))
             diff_view.update("")
             return
 
-        icon, color = STATUS_STYLE.get(prop.status, ("?", "#c0caf5"))
-        header_txt = Text()
-        header_txt.append(f"{icon} {prop.status.upper()}  ", style=f"bold {color}")
-        header_txt.append(f"{prop.repo}", style="bold #7aa2f7")
-        header_txt.append(f" ({prop.harness} · {prop.tool_name})\n", style="#bb9af7")
-        header_txt.append(prop.file_path, style="#c0caf5")
-        if prop.reason:
-            header_txt.append(f"  — {prop.reason}", style="#e0af68")
-        meta.update(header_txt)
-
         scroll = self.query_one("#diff-scroll", VerticalScroll)
         width = max(scroll.size.width - 4, 80)
-        diff_view.update(render_diff_ansi(prop, width=width))
+
+        if isinstance(entry, Proposal):
+            icon, color = STATUS_STYLE.get(entry.status, ("?", "#c0caf5"))
+            header_txt = Text()
+            header_txt.append(f"{icon} {entry.status.upper()}  ", style=f"bold {color}")
+            header_txt.append(f"{entry.repo}", style="bold #7aa2f7")
+            header_txt.append(f" ({entry.harness} · {entry.tool_name})\n", style="#bb9af7")
+            header_txt.append(entry.file_path, style="#c0caf5")
+            if entry.reason:
+                header_txt.append(f"  — {entry.reason}", style="#e0af68")
+            meta.update(header_txt)
+            diff_view.update(render_diff_ansi(entry, width=width))
+            return
+
+        icon, color = ("◆", "#e0af68") if entry.kind == "dirty" else ("⎇", "#7dcfff")
+        kind_label = "UNCOMMITTED" if entry.kind == "dirty" else "COMMIT"
+        header_txt = Text()
+        header_txt.append(f"{icon} {kind_label}  ", style=f"bold {color}")
+        header_txt.append(f"{entry.repo}", style="bold #7aa2f7")
+        header_txt.append(f" ({entry.subtitle})\n", style="#7dcfff")
+        detail = entry.rel_path if entry.kind == "dirty" else entry.title
+        header_txt.append(detail, style="#c0caf5")
+        meta.update(header_txt)
+
+        if entry.kind == "commit":
+            diff_str = self._commit_diff_cache.get(entry.id)
+            if diff_str is None:
+                diff_str = load_commit_diff(entry.repo_root, entry.commit_sha)
+                self._commit_diff_cache[entry.id] = diff_str
+        else:
+            diff_str = entry.diff_text or ""
+        diff_view.update(render_unified_diff_ansi(diff_str, width=width))
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
-        if isinstance(event.item, ProposalListItem):
-            self.selected_id = event.item.proposal_id
+        if isinstance(event.item, (ProposalListItem, GitListItem)):
+            self.selected_id = event.item.item_id
             self._render_selected()
 
     async def _send_daemon(self, msg: dict[str, Any]) -> None:
@@ -383,7 +479,7 @@ class DiffgateApp(App[None]):
             self._writer = None
 
     async def action_approve(self) -> None:
-        prop = self._get_selected()
+        prop = self._get_selected_proposal()
         if prop is None or prop.status != "pending":
             return
         await self._send_daemon({"type": "decide", "id": prop.id, "decision": "approved"})
@@ -393,7 +489,7 @@ class DiffgateApp(App[None]):
         await self._send_daemon({"type": "approve_all", "repo": repo_filter})
 
     def action_start_deny(self) -> None:
-        prop = self._get_selected()
+        prop = self._get_selected_proposal()
         if prop is None or prop.status != "pending":
             return
         self._denying_id = prop.id
@@ -419,7 +515,7 @@ class DiffgateApp(App[None]):
         )
 
     async def action_amend(self) -> None:
-        prop = self._get_selected()
+        prop = self._get_selected_proposal()
         if prop is None or prop.status != "pending":
             return
         suffix = Path(prop.file_path).suffix or ".txt"
