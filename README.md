@@ -13,6 +13,13 @@ A pre-edit review gate for AI coding agents. diffgate intercepts file edits from
 
 The design and the alternatives considered are in [ADR 0001](docs/adr/0001-pretooluse-daemon-and-tmux-tui.md). Domain terms are in [GLOSSARY.md](GLOSSARY.md).
 
+## Requirements
+
+- Python 3.12+ and [uv](https://docs.astral.sh/uv/)
+- [tmux](https://github.com/tmux/tmux) for the `diffgate status` status-bar badge
+- [`delta`](https://github.com/dandavison/delta) for diff rendering in `diffgate ui` (falls back to plain colored diffs if it is not installed)
+- macOS, Linux or WSL. Windows native is not supported, because the daemon uses a Unix domain socket.
+
 ## Install
 
 ```bash
@@ -22,7 +29,29 @@ diffgate ui              # open the review TUI
 diffgate status          # tmux status-bar badge when edits are pending
 ```
 
-Then register `diffgate-hook` as a `PreToolUse` hook for file-editing tools in your agent's settings.
+### Register the Claude Code hook
+
+Add this to `~/.claude/settings.json` (merge into any existing `hooks` key). `diffgate-hook` must be on your `PATH`, which `uv tool install .` takes care of. The matcher covers the three Claude Code file-editing tools the hook handles:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "diffgate-hook"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The hook reads the tool call as JSON on stdin and answers on stdout. The Antigravity CLI is also supported (tools `edit_file` and `write_file`).
 
 ## Development
 
